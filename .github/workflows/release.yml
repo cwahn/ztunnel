@@ -67,21 +67,27 @@ jobs:
       - name: Build and inspect the 64 KiB allocator
         shell: bash
         run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
           lock=$(sha256sum Cargo.lock)
           cargo "+$RUST_VERSION" build --locked --release --bin ztunnel
           test "$lock" = "$(sha256sum Cargo.lock)"
           shopt -s nullglob
-          headers=(target/release/build/tikv-jemalloc-sys/*/out/build/include/jemalloc/internal/jemalloc_internal_defs.h
-                   target/release/build/tikv-jemalloc-sys-*/out/build/include/jemalloc/internal/jemalloc_internal_defs.h)
-          test "${#headers[@]}" -eq 1
+          headers=("$CARGO_TARGET_DIR"/release/build/tikv-jemalloc-sys/*/out/build/include/jemalloc/internal/jemalloc_internal_defs.h
+                   "$CARGO_TARGET_DIR"/release/build/tikv-jemalloc-sys-*/out/build/include/jemalloc/internal/jemalloc_internal_defs.h)
+          if [[ ${#headers[@]} != 1 ]]; then
+            echo "::error::Expected one generated jemalloc header, found ${#headers[@]}"
+            find "$CARGO_TARGET_DIR" -name jemalloc_internal_defs.h -print
+            exit 1
+          fi
           grep -x '#define LG_PAGE 16' "${headers[0]}"
-          objdump -d --disassemble=_rjem_je_pages_boot target/release/ztunnel > "$RUNNER_TEMP/pages-boot.txt"
+          ztunnel="$CARGO_TARGET_DIR/release/ztunnel"
+          objdump -d --disassemble=_rjem_je_pages_boot "$ztunnel" > "$RUNNER_TEMP/pages-boot.txt"
           cat "$RUNNER_TEMP/pages-boot.txt"
           # Verify the linked code compares the sysconf page size with 65536.
           grep -A1 -E 'cmp[[:space:]]+x0,[[:space:]]*#((0x10|16),[[:space:]]*lsl[[:space:]]*#12|0x10000|65536)([[:space:]]|$)' "$RUNNER_TEMP/pages-boot.txt" |
             grep -E 'b\.hi[[:space:]]'
           mkdir -p "$RUNNER_TEMP/layer/usr/local/bin" "$RUNNER_TEMP/output"
-          install -m 0555 target/release/ztunnel "$RUNNER_TEMP/layer/usr/local/bin/ztunnel"
+          install -m 0555 "$ztunnel" "$RUNNER_TEMP/layer/usr/local/bin/ztunnel"
           tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
             -cf "$RUNNER_TEMP/output/layer.tar" -C "$RUNNER_TEMP/layer" usr/local/bin/ztunnel
           mv "$RUNNER_TEMP/pages-boot.txt" "$RUNNER_TEMP/output/"
