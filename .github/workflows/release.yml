@@ -1,0 +1,217 @@
+name: Publish downstream ztunnel
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ztunnel-release
+  cancel-in-progress: false
+
+# Update these together after reviewing the Istio release's istio.deps and image index.
+env:
+  VERSION: '1.32.0'
+  SOURCE_SHA: 82d679bb93131143902a9e7c2650821edc634e14
+  UPSTREAM: docker.io/istio/ztunnel
+  UPSTREAM_INDEX: sha256:9d7bdca90124e3680317c29b1e19a94335a15dba3ca51b8676c027b333869f69
+  UPSTREAM_AMD64: sha256:16f2523d4dca02beaadf1c8529aa436ef1a18a68615deb6dae3ca31dd7dd46b5
+  UPSTREAM_ARM64: sha256:910147f98c41271c2ddf0ac3a228c942f839402b3b9cd732b547fa52a54d8441
+  REPOSITORY: ghcr.io/cwahn/ztunnel
+  RUST_VERSION: '1.100.0'
+  PROTOC_VERSION: '33.2'
+  PROTOC_SHA256: 706662a332683aa2fffe1c4ea61588279d31679cd42d91c7d60a69651768edb8
+  CRANE_VERSION: v0.22.1
+  CRANE_SHA256: 898c0cff975f898a33e8c4580bdafb0e7c02c7faa33374e946762f97c4ab7110
+  REGCTL_VERSION: v0.11.7
+  REGCTL_SHA256: 9f349bab5c407ac04f3dabf99c7c7a6b0f9e9723c23f2775380e804d02c6dbb9
+
+jobs:
+  build:
+    if: github.repository == 'cwahn/ztunnel' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      BUILD_GOOS: linux
+      BUILD_GOARCH: arm64
+      JEMALLOC_SYS_WITH_LG_PAGE: '16'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: istio/ztunnel
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - name: Verify upstream source pin
+        shell: bash
+        run: |
+          test "$(uname -m)" = aarch64
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          git fetch --depth=1 origin "refs/tags/$VERSION:refs/tags/$VERSION"
+          test "$(git rev-parse "refs/tags/$VERSION^{commit}")" = "$SOURCE_SHA"
+          curl --fail --silent --show-error --location \
+            "https://raw.githubusercontent.com/istio/istio/$VERSION/istio.deps" |
+            jq -e --arg sha "$SOURCE_SHA" 'any(.[]; .name == "ZTUNNEL_REPO_SHA" and .lastStableSHA == $sha)'
+      - name: Install pinned Rust and protoc
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustc "+$RUST_VERSION" --version
+          cargo "+$RUST_VERSION" --version
+          gcc --version | sed -n '1p'
+          curl -fsSL -o "$RUNNER_TEMP/protoc.zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/protoc-$PROTOC_VERSION-linux-aarch_64.zip"
+          echo "$PROTOC_SHA256  $RUNNER_TEMP/protoc.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/protoc.zip" -d "$RUNNER_TEMP/protoc"
+          echo "PROTOC=$RUNNER_TEMP/protoc/bin/protoc" >> "$GITHUB_ENV"
+      - name: Build and inspect the 64 KiB allocator
+        shell: bash
+        run: |
+          lock=$(sha256sum Cargo.lock)
+          cargo "+$RUST_VERSION" build --locked --release --bin ztunnel
+          test "$lock" = "$(sha256sum Cargo.lock)"
+          shopt -s nullglob
+          headers=(target/release/build/tikv-jemalloc-sys/*/out/build/include/jemalloc/internal/jemalloc_internal_defs.h
+                   target/release/build/tikv-jemalloc-sys-*/out/build/include/jemalloc/internal/jemalloc_internal_defs.h)
+          test "${#headers[@]}" -eq 1
+          grep -x '#define LG_PAGE 16' "${headers[0]}"
+          objdump -d --disassemble=_rjem_je_pages_boot target/release/ztunnel > "$RUNNER_TEMP/pages-boot.txt"
+          cat "$RUNNER_TEMP/pages-boot.txt"
+          # Verify the linked code compares the sysconf page size with 65536.
+          grep -A1 -E 'cmp[[:space:]]+x0,[[:space:]]*#((0x10|16),[[:space:]]*lsl[[:space:]]*#12|0x10000|65536)([[:space:]]|$)' "$RUNNER_TEMP/pages-boot.txt" |
+            grep -E 'b\.hi[[:space:]]'
+          mkdir -p "$RUNNER_TEMP/layer/usr/local/bin" "$RUNNER_TEMP/output"
+          install -m 0555 target/release/ztunnel "$RUNNER_TEMP/layer/usr/local/bin/ztunnel"
+          tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner \
+            -cf "$RUNNER_TEMP/output/layer.tar" -C "$RUNNER_TEMP/layer" usr/local/bin/ztunnel
+          mv "$RUNNER_TEMP/pages-boot.txt" "$RUNNER_TEMP/output/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ztunnel-arm64-layer
+          path: ${{ runner.temp }}/output/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify-amd64:
+    if: github.repository == 'cwahn/ztunnel' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Smoke-test the exact upstream amd64 image
+        shell: bash
+        run: |
+          docker run --rm --platform linux/amd64 --entrypoint /usr/local/bin/ztunnel \
+            "$UPSTREAM@$UPSTREAM_AMD64" version | tee "$RUNNER_TEMP/version"
+          grep -F "$VERSION" "$RUNNER_TEMP/version"
+
+  publish:
+    needs: [build, verify-amd64]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    permissions:
+      packages: write
+      attestations: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: ztunnel-arm64-layer
+          path: ${{ runner.temp }}/output
+      - name: Install pinned registry tools
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p tools
+          curl -fsSL -o crane.tar.gz \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_Linux_arm64.tar.gz"
+          echo "$CRANE_SHA256  crane.tar.gz" | sha256sum -c -
+          tar -xzf crane.tar.gz -C tools crane
+          curl -fsSL -o tools/regctl \
+            "https://github.com/regclient/regclient/releases/download/$REGCTL_VERSION/regctl-linux-arm64"
+          echo "$REGCTL_SHA256  tools/regctl" | sha256sum -c -
+          chmod +x tools/regctl
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Verify upstream index
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          crane manifest "$UPSTREAM@$UPSTREAM_INDEX" > upstream.json
+          for arch in amd64 arm64; do
+            case "$arch" in
+              amd64) digest="$UPSTREAM_AMD64" ;;
+              arm64) digest="$UPSTREAM_ARM64" ;;
+            esac
+            jq -e --arg arch "$arch" --arg digest "$digest" '
+              [.manifests[] | select(.platform.os == "linux" and .platform.architecture == $arch)]
+              | length == 1 and .[0].digest == $digest' upstream.json
+          done
+      - name: Assemble and verify both images by digest
+        id: assemble
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          cd "$RUNNER_TEMP"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          crane cp "$UPSTREAM@$UPSTREAM_AMD64" "$REPOSITORY@$UPSTREAM_AMD64"
+          test "$(crane digest "$REPOSITORY@$UPSTREAM_AMD64")" = "$UPSTREAM_AMD64"
+          arm_ref=$(crane mutate "$UPSTREAM@$UPSTREAM_ARM64" --append output/layer.tar \
+            --label "org.opencontainers.image.source=https://github.com/cwahn/ztunnel" --repo "$REPOSITORY")
+          docker run --rm --platform linux/arm64 --entrypoint /usr/local/bin/ztunnel "$arm_ref" version | tee version
+          grep -F "$VERSION" version
+          grep -F "$SOURCE_SHA" version
+          # Compare the shipped executable with the one inspected in the build job.
+          binary=usr/local/bin/ztunnel
+          crane export "$arm_ref" - | tar -xOf - "$binary" > shipped-ztunnel
+          tar -xOf output/layer.tar "$binary" > built-ztunnel
+          test -s shipped-ztunnel
+          cmp shipped-ztunnel built-ztunnel
+          sha256sum shipped-ztunnel
+          crane manifest "$arm_ref" > arm64.json
+          arm_size=$(wc -c < arm64.json)
+          arm_digest="sha256:$(sha256sum arm64.json | cut -d' ' -f1)"
+          test "$arm_ref" = "$REPOSITORY@$arm_digest"
+          jq -c --arg amd "$UPSTREAM_AMD64" --arg arm "$arm_digest" --argjson size "$arm_size" \
+            --slurpfile arm_manifest arm64.json '{
+              schemaVersion: 2, mediaType: "application/vnd.oci.image.index.v1+json",
+              manifests: [
+                (.manifests[] | select(.digest == $amd)),
+                (.manifests[] | select(.platform.os == "linux" and .platform.architecture == "arm64")
+                 | .digest = $arm | .size = $size | .mediaType = $arm_manifest[0].mediaType)
+              ],
+              annotations: {"org.opencontainers.image.source":"https://github.com/cwahn/ztunnel"}
+            }' upstream.json > index.json
+          index_digest="sha256:$(sha256sum index.json | cut -d' ' -f1)"
+          regctl manifest put --by-digest --content-type application/vnd.oci.image.index.v1+json \
+            "$REPOSITORY:$VERSION" < index.json
+          test "$(crane digest "$REPOSITORY@$index_digest")" = "$index_digest"
+          echo "digest=$index_digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ env.REPOSITORY }}
+          subject-digest: ${{ steps.assemble.outputs.digest }}
+      - name: Publish the immutable version tag
+        shell: bash
+        env:
+          INDEX_DIGEST: ${{ steps.assemble.outputs.digest }}
+        run: |
+          cd "$RUNNER_TEMP"
+          tag="$REPOSITORY:$VERSION"
+          if existing=$(crane digest "$tag" 2> lookup.err); then
+            test "$existing" = "$INDEX_DIGEST" || {
+              echo "::error::$tag already points to $existing; refusing to overwrite it"
+              exit 1
+            }
+          else
+            cat lookup.err >&2
+            grep -q 'MANIFEST_UNKNOWN' lookup.err
+            crane tag "$REPOSITORY@$INDEX_DIGEST" "$VERSION"
+          fi
+          test "$(crane digest "$tag")" = "$INDEX_DIGEST"
+          {
+            echo "Image: \`$tag@$INDEX_DIGEST\`"
+            echo
+            echo "Source: \`$SOURCE_SHA\`; workflow: \`$GITHUB_SHA\`; upstream index: \`$UPSTREAM_INDEX\`"
+            echo
+            jq -r '.manifests[] | "- \(.platform.os)/\(.platform.architecture): `\(.digest)`"' index.json
+          } | tee -a "$GITHUB_STEP_SUMMARY"
